@@ -43,6 +43,14 @@ pub struct Cli {
     #[arg(long = "output-schema", value_name = "FILE", global = true)]
     pub output_schema: Option<PathBuf>,
 
+    /// Persist OBJECTIVE as a Goal and follow its automatic turns until it stops.
+    #[arg(
+        long,
+        value_name = "OBJECTIVE",
+        conflicts_with_all = ["prompt", "ephemeral"]
+    )]
+    pub goal: Option<String>,
+
     #[clap(skip)]
     pub config_overrides: CliConfigOverrides,
 
@@ -71,8 +79,27 @@ pub struct Cli {
     /// Initial instructions for the agent. If not provided as an argument (or
     /// if `-` is used), instructions are read from stdin. If stdin is piped and
     /// a prompt is also provided, stdin is appended as a `<stdin>` block.
-    #[arg(value_name = "PROMPT", value_hint = clap::ValueHint::Other)]
+    #[arg(
+        value_name = "PROMPT",
+        value_hint = clap::ValueHint::Other,
+        conflicts_with = "goal"
+    )]
     pub prompt: Option<String>,
+}
+
+impl Cli {
+    pub(crate) fn validate_goal_mode(&self) -> Result<(), String> {
+        if self.goal.is_some() && self.command.is_some() {
+            return Err("--goal cannot be combined with an exec subcommand".to_string());
+        }
+        if self.goal.is_some() && !self.images.is_empty() {
+            return Err("--goal cannot be combined with --image".to_string());
+        }
+        if self.goal.is_some() && self.output_schema.is_some() {
+            return Err("--goal cannot be combined with --output-schema".to_string());
+        }
+        Ok(())
+    }
 }
 
 impl std::ops::Deref for Cli {

@@ -9,6 +9,7 @@ mod event_processor;
 mod event_processor_with_human_output;
 pub(crate) mod event_processor_with_jsonl_output;
 pub(crate) mod exec_events;
+mod goal_lifecycle;
 
 pub use cli::Cli;
 pub use cli::Command;
@@ -31,6 +32,11 @@ use codex_app_server_protocol::ReviewTarget as ApiReviewTarget;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ServerRequest;
 use codex_app_server_protocol::Thread as AppServerThread;
+use codex_app_server_protocol::ThreadGoalGetParams;
+use codex_app_server_protocol::ThreadGoalGetResponse;
+use codex_app_server_protocol::ThreadGoalSetParams;
+use codex_app_server_protocol::ThreadGoalSetResponse;
+use codex_app_server_protocol::ThreadGoalStatus;
 use codex_app_server_protocol::ThreadItem as AppServerThreadItem;
 use codex_app_server_protocol::ThreadListParams;
 use codex_app_server_protocol::ThreadListResponse;
@@ -72,6 +78,7 @@ use codex_core::config::resolve_profile_v2_config_path;
 use codex_core::find_thread_meta_by_name_str;
 use codex_core::format_exec_policy_error_with_source;
 use codex_core::path_utils;
+use codex_features::Feature;
 use codex_feedback::CodexFeedback;
 use codex_git_utils::get_git_repo_root;
 use codex_login::AuthConfig;
@@ -159,6 +166,10 @@ use uuid::Uuid;
 
 use crate::cli::Command as ExecCommand;
 use crate::event_processor::EventProcessor;
+use crate::goal_lifecycle::GoalDisposition;
+use crate::goal_lifecycle::GoalTurnDisposition;
+use crate::goal_lifecycle::disposition_for_status;
+use crate::goal_lifecycle::disposition_for_turn_status;
 
 const DEFAULT_ANALYTICS_ENABLED: bool = true;
 const EXEC_DEFAULT_LOG_FILTER: &str = "error,opentelemetry_sdk=off,opentelemetry_otlp=off";
@@ -171,6 +182,46 @@ enum InitialOperation {
     Review {
         review_request: ReviewRequest,
     },
+    StartGoal {
+        objective: String,
+    },
+    FollowGoal,
+}
+
+enum ExecLifecycle {
+    SingleTurn { turn_id: String },
+    Goal { turn_id: Option<String> },
+}
+
+impl ExecLifecycle {
+    fn current_turn_id(&self) -> Option<&str> {
+        match self {
+            Self::SingleTurn { turn_id } => Some(turn_id),
+            Self::Goal { turn_id } => turn_id.as_deref(),
+        }
+    }
+
+    fn is_goal(&self) -> bool {
+        matches!(self, Self::Goal { .. })
+    }
+
+    fn adopt_goal_turn(&mut self, turn_id: String) -> bool {
+        match self {
+            Self::Goal {
+                turn_id: current_turn_id,
+            } if current_turn_id.is_none() => {
+                *current_turn_id = Some(turn_id);
+                true
+            }
+            Self::SingleTurn { .. } | Self::Goal { .. } => false,
+        }
+    }
+
+    fn wait_for_goal_turn(&mut self) {
+        if let Self::Goal { turn_id } = self {
+            *turn_id = None;
+        }
+    }
 }
 
 enum StdinPromptBehavior {
@@ -183,6 +234,8 @@ enum StdinPromptBehavior {
     /// If stdin is piped alongside a positional prompt, treat stdin as
     /// additional context to append rather than as the primary prompt.
     OptionalAppend,
+    /// Read a piped prompt when present, otherwise allow a promptless resume.
+    OptionalPrimary,
 }
 
 struct RequestIdSequencer {
@@ -216,6 +269,7 @@ struct ExecRunArgs {
     oss: bool,
     output_schema_path: Option<PathBuf>,
     prompt: Option<String>,
+    goal: Option<String>,
     skip_git_repo_check: bool,
     stderr_with_ansi: bool,
 }
@@ -242,6 +296,11 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         tracing::warn!(?err, "Failed to set codex exec originator override {err:?}");
     }
 
+    if let Err(err) = cli.validate_goal_mode() {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
+
     let Cli {
         command,
         strict_config,
@@ -254,6 +313,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         last_message_file,
         json: json_mode,
         prompt,
+        goal,
         output_schema: output_schema_path,
         mut config_overrides,
     } = cli;
@@ -590,6 +650,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         oss,
         output_schema_path,
         prompt,
+        goal,
         skip_git_repo_check,
         stderr_with_ansi,
     })
@@ -688,6 +749,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         oss,
         output_schema_path,
         prompt,
+        goal,
         skip_git_repo_check,
         stderr_with_ansi,
     } = args;
@@ -721,13 +783,32 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
     let default_approval_policy = config.permissions.approval_policy.value();
     let default_effort = config.model_reasoning_effort.clone();
 
-    let (initial_operation, prompt_summary) = match (command.as_ref(), prompt, images) {
-        (Some(ExecCommand::Review(review_cli)), _, _) => {
+    let (initial_operation, prompt_summary) = match (goal, command.as_ref(), prompt, images) {
+        (Some(goal), None, None, imgs) => {
+            if !imgs.is_empty() || output_schema_path.is_some() || config.ephemeral {
+                return Err(anyhow::anyhow!(
+                    "--goal only supports persisted text objectives"
+                ));
+            }
+            if !config.features.enabled(Feature::Goals) {
+                return Err(anyhow::anyhow!(
+                    "--goal requires the goals feature to be enabled"
+                ));
+            }
+            let objective = resolve_prompt(Some(goal));
+            (
+                InitialOperation::StartGoal {
+                    objective: objective.clone(),
+                },
+                objective,
+            )
+        }
+        (None, Some(ExecCommand::Review(review_cli)), _, _) => {
             let review_request = build_review_request(review_cli)?;
             let summary = codex_core::review_prompts::user_facing_hint(&review_request.target);
             (InitialOperation::Review { review_request }, summary)
         }
-        (Some(ExecCommand::Resume(args)), root_prompt, imgs) => {
+        (None, Some(ExecCommand::Resume(args)), root_prompt, imgs) => {
             let prompt_arg = args
                 .prompt
                 .clone()
@@ -739,27 +820,46 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                     }
                 })
                 .or(root_prompt);
-            let prompt_text = resolve_prompt(prompt_arg);
-            let mut items: Vec<UserInput> = imgs
-                .into_iter()
-                .chain(args.images.iter().cloned())
-                .map(|path| UserInput::LocalImage { path, detail: None })
-                .collect();
-            items.push(UserInput::Text {
-                text: prompt_text.clone(),
-                // CLI input doesn't track UI element ranges, so none are available here.
-                text_elements: Vec::new(),
-            });
-            let output_schema = load_output_schema(output_schema_path.clone());
-            (
-                InitialOperation::UserTurn {
-                    items,
-                    output_schema,
-                },
-                prompt_text,
-            )
+            match resolve_optional_resume_prompt(prompt_arg) {
+                Some(prompt_text) => {
+                    let mut items: Vec<UserInput> = imgs
+                        .into_iter()
+                        .chain(args.images.iter().cloned())
+                        .map(|path| UserInput::LocalImage { path, detail: None })
+                        .collect();
+                    items.push(UserInput::Text {
+                        text: prompt_text.clone(),
+                        // CLI input doesn't track UI element ranges, so none are available here.
+                        text_elements: Vec::new(),
+                    });
+                    let output_schema = load_output_schema(output_schema_path.clone());
+                    (
+                        InitialOperation::UserTurn {
+                            items,
+                            output_schema,
+                        },
+                        prompt_text,
+                    )
+                }
+                None => {
+                    if !imgs.is_empty() || !args.images.is_empty() || output_schema_path.is_some() {
+                        return Err(anyhow::anyhow!(
+                            "promptless resume cannot be combined with images or --output-schema"
+                        ));
+                    }
+                    if !config.features.enabled(Feature::Goals) {
+                        return Err(anyhow::anyhow!(
+                            "promptless resume requires the goals feature to be enabled"
+                        ));
+                    }
+                    (
+                        InitialOperation::FollowGoal,
+                        "resume active goal".to_string(),
+                    )
+                }
+            }
         }
-        (None, root_prompt, imgs) => {
+        (None, None, root_prompt, imgs) => {
             let prompt_text = resolve_root_prompt(root_prompt);
             let mut items: Vec<UserInput> = imgs
                 .into_iter()
@@ -778,6 +878,11 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                 },
                 prompt_text,
             )
+        }
+        (Some(_), Some(_), _, _) | (Some(_), None, Some(_), _) => {
+            return Err(anyhow::anyhow!(
+                "--goal cannot be combined with an exec subcommand or positional prompt"
+            ));
         }
     };
 
@@ -800,12 +905,22 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
 
     // Handle resume subcommand through existing `thread/list` + `thread/resume`
     // APIs so exec no longer reaches into rollout storage directly.
+    let following_goal = matches!(&initial_operation, InitialOperation::FollowGoal);
     let (primary_thread_id, fallback_session_configured) = if let Some(ExecCommand::Resume(args)) =
         command.as_ref()
     {
         if let Some(thread_id) =
             resolve_resume_thread_id(&client, &config, state_db.as_ref(), args).await?
         {
+            if following_goal {
+                let goal_status =
+                    get_thread_goal_status(&client, &mut request_ids, thread_id.as_str()).await?;
+                if goal_status != Some(ThreadGoalStatus::Active) {
+                    return Err(anyhow::anyhow!(
+                        "resumed thread has no active goal; specify a prompt to start a turn"
+                    ));
+                }
+            }
             let response: ThreadResumeResponse = send_request_with_response(
                 &client,
                 ClientRequest::ThreadResume {
@@ -825,6 +940,9 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                     .map_err(anyhow::Error::msg)?;
             (session_configured.thread_id, session_configured)
         } else {
+            if following_goal {
+                return Err(anyhow::anyhow!("no session found to resume"));
+            }
             let response: ThreadStartResponse = send_request_with_response(
                 &client,
                 ClientRequest::ThreadStart {
@@ -884,7 +1002,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         }
     });
 
-    let task_id = match initial_operation {
+    let mut lifecycle = match initial_operation {
         InitialOperation::UserTurn {
             items,
             output_schema,
@@ -922,7 +1040,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             .map_err(anyhow::Error::msg)?;
             let task_id = response.turn.id;
             info!("Sent prompt with event ID: {task_id}");
-            task_id
+            ExecLifecycle::SingleTurn { turn_id: task_id }
         }
         InitialOperation::Review { review_request } => {
             let response: ReviewStartResponse = send_request_with_response(
@@ -947,38 +1065,69 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             ));
             let task_id = response.turn.id;
             info!("Sent review request with event ID: {task_id}");
-            task_id
+            ExecLifecycle::SingleTurn { turn_id: task_id }
         }
+        InitialOperation::StartGoal { objective } => {
+            let response: ThreadGoalSetResponse = send_request_with_response(
+                &client,
+                ClientRequest::ThreadGoalSet {
+                    request_id: request_ids.next(),
+                    params: ThreadGoalSetParams {
+                        thread_id: primary_thread_id_for_span.clone(),
+                        objective: Some(objective),
+                        status: Some(ThreadGoalStatus::Active),
+                        token_budget: None,
+                    },
+                },
+                "thread/goal/set",
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
+            if response.goal.status != ThreadGoalStatus::Active {
+                return Err(anyhow::anyhow!(
+                    "new goal did not become active: {:?}",
+                    response.goal.status
+                ));
+            }
+            ExecLifecycle::Goal { turn_id: None }
+        }
+        InitialOperation::FollowGoal => ExecLifecycle::Goal { turn_id: None },
     };
-    exec_span.record("turn.id", task_id.as_str());
+    if let Some(turn_id) = lifecycle.current_turn_id() {
+        exec_span.record("turn.id", turn_id);
+    }
 
-    // Run the loop until the task is complete.
     // Track whether a fatal error was reported by the server so we can
     // exit with a non-zero status for automation-friendly signaling.
     let mut error_seen = false;
     let mut interrupt_channel_open = true;
     let primary_thread_id_for_requests = primary_thread_id.to_string();
-    loop {
+    'event_loop: loop {
         let server_event = tokio::select! {
             maybe_interrupt = interrupt_rx.recv(), if interrupt_channel_open => {
                 if maybe_interrupt.is_none() {
                     interrupt_channel_open = false;
                     continue;
                 }
-                if let Err(err) = send_request_with_response::<TurnInterruptResponse>(
-                    &client,
-                    ClientRequest::TurnInterrupt {
-                        request_id: request_ids.next(),
-                        params: TurnInterruptParams {
-                            thread_id: primary_thread_id_for_requests.clone(),
-                            turn_id: task_id.clone(),
+                if let Some(turn_id) = lifecycle.current_turn_id() {
+                    if let Err(err) = send_request_with_response::<TurnInterruptResponse>(
+                        &client,
+                        ClientRequest::TurnInterrupt {
+                            request_id: request_ids.next(),
+                            params: TurnInterruptParams {
+                                thread_id: primary_thread_id_for_requests.clone(),
+                                turn_id: turn_id.to_string(),
+                            },
                         },
-                    },
-                    "turn/interrupt",
-                )
-                .await
-                {
-                    warn!("turn/interrupt failed: {err}");
+                        "turn/interrupt",
+                    )
+                    .await
+                    {
+                        warn!("turn/interrupt failed: {err}");
+                    }
+                } else {
+                    error_seen = true;
+                    break 'event_loop;
                 }
                 continue;
             }
@@ -995,16 +1144,45 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             }
             InProcessServerEvent::ServerNotification(notification) => {
                 let mut notification = *notification;
+                if lifecycle.is_goal()
+                    && lifecycle.current_turn_id().is_none()
+                    && let Some(disposition) = idle_goal_notification_disposition(
+                        &notification,
+                        &primary_thread_id_for_requests,
+                    )
+                {
+                    match disposition {
+                        GoalDisposition::Continue => {}
+                        GoalDisposition::ExitSuccess => break 'event_loop,
+                        GoalDisposition::ExitFailure => {
+                            report_unsuccessful_goal_notification(
+                                &mut *event_processor,
+                                &notification,
+                            );
+                            error_seen = true;
+                            break 'event_loop;
+                        }
+                    }
+                }
+
+                if let ServerNotification::TurnStarted(payload) = &notification
+                    && payload.thread_id == primary_thread_id_for_requests
+                    && lifecycle.adopt_goal_turn(payload.turn.id.clone())
+                {
+                    exec_span.record("turn.id", payload.turn.id.as_str());
+                }
+
+                let current_turn_id = lifecycle.current_turn_id();
                 if let ServerNotification::Error(payload) = &notification {
                     if payload.thread_id == primary_thread_id_for_requests
-                        && payload.turn_id == task_id
+                        && current_turn_id == Some(payload.turn_id.as_str())
                         && !payload.will_retry
                     {
                         error_seen = true;
                     }
                 } else if let ServerNotification::TurnCompleted(payload) = &notification
                     && payload.thread_id == primary_thread_id_for_requests
-                    && payload.turn.id == task_id
+                    && current_turn_id == Some(payload.turn.id.as_str())
                     && matches!(
                         payload.turn.status,
                         codex_app_server_protocol::TurnStatus::Failed
@@ -1014,11 +1192,19 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                     error_seen = true;
                 }
 
-                if should_process_notification(
-                    &notification,
-                    &primary_thread_id_for_requests,
-                    &task_id,
-                ) {
+                if let Some(current_turn_id) = current_turn_id
+                    && should_process_notification(
+                        &notification,
+                        &primary_thread_id_for_requests,
+                        current_turn_id,
+                    )
+                {
+                    let completed_turn_status = match &notification {
+                        ServerNotification::TurnCompleted(payload) => {
+                            Some(payload.turn.status.clone())
+                        }
+                        _ => None,
+                    };
                     maybe_backfill_turn_completed_items(
                         config.ephemeral,
                         &client,
@@ -1027,20 +1213,42 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                     )
                     .await;
 
-                    match event_processor.process_server_notification(notification) {
-                        CodexStatus::Running => {}
-                        CodexStatus::InitiateShutdown => {
-                            if let Err(err) = request_shutdown(
-                                &client,
-                                &mut request_ids,
-                                &primary_thread_id_for_requests,
-                            )
-                            .await
-                            {
-                                warn!("thread/unsubscribe failed during shutdown: {err}");
+                    let processor_status =
+                        event_processor.process_server_notification(notification);
+                    if lifecycle.is_goal()
+                        && let Some(completed_turn_status) = completed_turn_status
+                    {
+                        match disposition_for_turn_status(completed_turn_status) {
+                            GoalTurnDisposition::CheckGoal => {
+                                let goal_status = get_thread_goal_status(
+                                    &client,
+                                    &mut request_ids,
+                                    &primary_thread_id_for_requests,
+                                )
+                                .await?;
+                                match disposition_for_status(goal_status) {
+                                    GoalDisposition::Continue => {
+                                        lifecycle.wait_for_goal_turn();
+                                    }
+                                    GoalDisposition::ExitSuccess => break 'event_loop,
+                                    GoalDisposition::ExitFailure => {
+                                        report_unsuccessful_goal(
+                                            &mut *event_processor,
+                                            goal_status,
+                                        );
+                                        error_seen = true;
+                                        break 'event_loop;
+                                    }
+                                }
                             }
-                            break;
+                            GoalTurnDisposition::ExitFailure => {
+                                error_seen = true;
+                                break 'event_loop;
+                            }
+                            GoalTurnDisposition::Ignore => {}
                         }
+                    } else if processor_status == CodexStatus::InitiateShutdown {
+                        break 'event_loop;
                     }
                 }
             }
@@ -1052,6 +1260,12 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         }
     }
 
+    if let Err(err) =
+        request_shutdown(&client, &mut request_ids, &primary_thread_id_for_requests).await
+    {
+        warn!("thread/unsubscribe failed during shutdown: {err}");
+    }
+
     if let Err(err) = client.shutdown().await {
         warn!("in-process app-server shutdown failed: {err}");
     }
@@ -1061,6 +1275,72 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+async fn get_thread_goal_status(
+    client: &InProcessAppServerClient,
+    request_ids: &mut RequestIdSequencer,
+    thread_id: &str,
+) -> anyhow::Result<Option<ThreadGoalStatus>> {
+    let response: ThreadGoalGetResponse = send_request_with_response(
+        client,
+        ClientRequest::ThreadGoalGet {
+            request_id: request_ids.next(),
+            params: ThreadGoalGetParams {
+                thread_id: thread_id.to_string(),
+            },
+        },
+        "thread/goal/get",
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+    Ok(response.goal.map(|goal| goal.status))
+}
+
+fn idle_goal_notification_disposition(
+    notification: &ServerNotification,
+    thread_id: &str,
+) -> Option<GoalDisposition> {
+    match notification {
+        ServerNotification::ThreadGoalUpdated(payload) if payload.thread_id == thread_id => {
+            Some(disposition_for_status(Some(payload.goal.status)))
+        }
+        ServerNotification::ThreadGoalCleared(payload) if payload.thread_id == thread_id => {
+            Some(GoalDisposition::ExitFailure)
+        }
+        _ => None,
+    }
+}
+
+fn report_unsuccessful_goal(
+    event_processor: &mut dyn EventProcessor,
+    status: Option<ThreadGoalStatus>,
+) {
+    let status = status.map_or("missing", thread_goal_status_name);
+    event_processor.process_warning(format!("goal stopped with status {status}"));
+}
+
+fn report_unsuccessful_goal_notification(
+    event_processor: &mut dyn EventProcessor,
+    notification: &ServerNotification,
+) {
+    let status = match notification {
+        ServerNotification::ThreadGoalUpdated(payload) => Some(payload.goal.status),
+        ServerNotification::ThreadGoalCleared(_) => None,
+        _ => return,
+    };
+    report_unsuccessful_goal(event_processor, status);
+}
+
+fn thread_goal_status_name(status: ThreadGoalStatus) -> &'static str {
+    match status {
+        ThreadGoalStatus::Active => "active",
+        ThreadGoalStatus::Paused => "paused",
+        ThreadGoalStatus::Blocked => "blocked",
+        ThreadGoalStatus::UsageLimited => "usage_limited",
+        ThreadGoalStatus::BudgetLimited => "budget_limited",
+        ThreadGoalStatus::Complete => "complete",
+    }
 }
 
 fn thread_start_params_from_config(config: &Config) -> ThreadStartParams {
@@ -1915,6 +2195,10 @@ fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> Option<String> {
         StdinPromptBehavior::OptionalAppend => {
             eprintln!("Reading additional input from stdin...");
         }
+        StdinPromptBehavior::OptionalPrimary if stdin_is_terminal => return None,
+        StdinPromptBehavior::OptionalPrimary => {
+            eprintln!("Reading prompt from stdin...");
+        }
     }
 
     let mut bytes = Vec::new();
@@ -1933,7 +2217,7 @@ fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> Option<String> {
 
     if buffer.trim().is_empty() {
         match behavior {
-            StdinPromptBehavior::OptionalAppend => None,
+            StdinPromptBehavior::OptionalAppend | StdinPromptBehavior::OptionalPrimary => None,
             StdinPromptBehavior::RequiredIfPiped | StdinPromptBehavior::Forced => {
                 eprintln!("No prompt provided via stdin.");
                 std::process::exit(1);
@@ -1941,6 +2225,13 @@ fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> Option<String> {
         }
     } else {
         Some(buffer)
+    }
+}
+
+fn resolve_optional_resume_prompt(prompt_arg: Option<String>) -> Option<String> {
+    match prompt_arg {
+        Some(prompt) => Some(resolve_prompt(Some(prompt))),
+        None => read_prompt_from_stdin(StdinPromptBehavior::OptionalPrimary),
     }
 }
 
