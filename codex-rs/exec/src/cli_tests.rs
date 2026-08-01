@@ -75,6 +75,58 @@ fn parses_config_isolation_flags() {
 }
 
 #[test]
+fn parses_goal_objective() {
+    let cli = Cli::parse_from(["codex-exec", "--goal", "ship the release"]);
+
+    assert_eq!(cli.goal.as_deref(), Some("ship the release"));
+    assert_eq!(cli.prompt, None);
+    assert!(cli.command.is_none());
+}
+
+#[test]
+fn goal_conflicts_with_prompt_and_prompt_bound_inputs() {
+    for conflicting_args in [
+        vec!["--goal", "ship", "prompt"],
+        vec!["--goal", "ship", "--ephemeral"],
+    ] {
+        let error = Cli::try_parse_from(std::iter::once("codex-exec").chain(conflicting_args))
+            .expect_err("goal should conflict with prompt-bound input");
+
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    let cli = Cli::parse_from(["codex-exec", "--goal", "ship", "--image", "/tmp/input.png"]);
+    let error = cli
+        .validate_goal_mode()
+        .expect_err("goal should reject image input");
+    assert_eq!(error, "--goal cannot be combined with --image");
+
+    let cli = Cli::parse_from([
+        "codex-exec",
+        "--goal",
+        "ship",
+        "--output-schema",
+        "/tmp/schema.json",
+    ]);
+    let error = cli
+        .validate_goal_mode()
+        .expect_err("goal should reject an output schema");
+    assert_eq!(error, "--goal cannot be combined with --output-schema");
+}
+
+#[test]
+fn goal_rejects_exec_subcommands() {
+    for subcommand in ["resume", "review"] {
+        let cli = Cli::parse_from(["codex-exec", "--goal", "ship", subcommand]);
+        let error = cli
+            .validate_goal_mode()
+            .expect_err("goal should reject exec subcommands");
+
+        assert_eq!(error, "--goal cannot be combined with an exec subcommand");
+    }
+}
+
+#[test]
 fn approve_for_me_flag_applies_to_resume_when_passed_at_exec_root() {
     for flag in ["--approve-for-me", "--not-so-yolo"] {
         let cli = Cli::parse_from(["codex-exec", flag, "resume", "--last"]);
